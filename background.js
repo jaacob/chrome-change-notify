@@ -122,8 +122,10 @@ function computeEffectiveInterval(monitor) {
 let checkQueue = [];
 let isProcessing = false;
 
-// Sticky window - created once, reused for all dynamic page checks
+// Sticky window - created on demand, reused for dynamic page checks, and
+// closed as soon as no active monitor remains (see closeStickyWindowIfIdle)
 let stickyWindowId = null;
+let dynamicChecksInFlight = 0;
 
 // ============================================================================
 // EXTENSION LIFECYCLE
@@ -136,12 +138,14 @@ chrome.runtime.onInstalled.addListener(async () => {
   }
   // Clean up any orphaned sticky window from previous install
   await cleanupOrphanedWindow();
+  await closeStickyWindowIfIdle();
   scheduleAllMonitors();
 });
 
 chrome.runtime.onStartup.addListener(async () => {
   // Validate stored window ID on startup
   await cleanupOrphanedWindow();
+  await closeStickyWindowIfIdle();
   scheduleAllMonitors();
 });
 
@@ -222,6 +226,7 @@ chrome.alarms.onAlarm.addListener((alarm) => {
     // remains visible (with "Expired" badge) until tierarchive fires at +24h.
     const monitorId = alarm.name.replace('tiergrace_', '');
     chrome.alarms.clear(`monitor_${monitorId}`);
+    closeStickyWindowIfIdle();
   } else if (alarm.name.startsWith('tierarchive_')) {
     // 24h post-expiration — auto-archive the monitor.
     const monitorId = alarm.name.replace('tierarchive_', '');
@@ -398,6 +403,7 @@ async function archiveMonitor(monitorId) {
     lastChangeDetected: null // Clear change indicator when archiving
   });
   await clearMonitorAlarms(monitorId);
+  await closeStickyWindowIfIdle();
   return { success: true };
 }
 
@@ -449,6 +455,7 @@ async function setExpiration(monitorId, expiresAt) {
     }
   }
 
+  await closeStickyWindowIfIdle();
   return { success: true };
 }
 
@@ -651,10 +658,8 @@ async function deleteMonitor(id) {
     await updateBadgeForUrl(monitor.url);
   }
 
-  // Close sticky window if no monitors left
-  if (filtered.length === 0) {
-    await closeStickyWindow();
-  }
+  // Close sticky window if no active monitors left
+  await closeStickyWindowIfIdle();
 
   return { success: true };
 }
@@ -927,6 +932,21 @@ async function ensureStickyWindow() {
   return stickyWindowId;
 }
 
+// A monitor is active while it can still be checked: not archived and not
+// past its post-expiration grace period.
+function isActiveMonitor(m) {
+  return !m.isArchived && !(m.expiresAt && Date.now() >= m.expiresAt + EXPIRATION_CHECK_GRACE);
+}
+
+// The hidden window holds a live page (and its whole WebContent process) in
+// memory, so it must only exist while there is something left to check.
+async function closeStickyWindowIfIdle() {
+  if (dynamicChecksInFlight > 0) return;
+  const monitors = await getMonitors();
+  if (monitors.some(isActiveMonitor)) return;
+  await closeStickyWindow();
+}
+
 async function closeStickyWindow() {
   // Get from storage in case service worker restarted
   const stored = await chrome.storage.local.get(['stickyWindowId']);
@@ -1100,6 +1120,17 @@ function parseHtmlForElement(html, selector, selectorPath) {
 
 // Check dynamic page using sticky window
 async function checkDynamicPage(monitor) {
+  dynamicChecksInFlight++;
+  try {
+    return await runDynamicCheck(monitor);
+  } finally {
+    dynamicChecksInFlight--;
+    // The check may have been the last one before expiry/archive
+    await closeStickyWindowIfIdle();
+  }
+}
+
+async function runDynamicCheck(monitor) {
   const windowId = await ensureStickyWindow();
   const windowInfo = await chrome.windows.get(windowId, { populate: true });
   const tabId = windowInfo.tabs[0].id;
